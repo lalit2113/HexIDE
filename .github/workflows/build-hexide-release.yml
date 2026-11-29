@@ -1,4 +1,4 @@
-name: Build Signed Axiom Code Release APK
+name: Build Signed Hex IDE Release APK
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Prepare Base Source & Apply Axiom Code Overlay
+      - name: Prepare Base Source & Apply Hex IDE Overlay
         run: |
           if [ ! -f "package.json" ]; then
             if [ -f "Acode-1.13.5.zip" ]; then
@@ -26,12 +26,17 @@ jobs:
             rm -rf base_tmp Acode-1.13.5.zip
           fi
 
-          if [ -f "AxiomCode-1.13.5-overlay.zip" ]; then
-            rm -rf overlay_tmp
-            unzip -qo AxiomCode-1.13.5-overlay.zip -d overlay_tmp
-            bash overlay_tmp/apply-overlay.sh .
-            rm -rf overlay_tmp
+          OVERLAY_ZIP=$(ls -1t HexIDE-1.13.5-overlay*.zip AxiomCode-1.13.5-overlay*.zip 2>/dev/null | head -n 1 || true)
+          if [ -z "$OVERLAY_ZIP" ]; then
+            echo "Error: No HexIDE or AxiomCode overlay ZIP found!"
+            exit 1
           fi
+
+          echo "Applying overlay: $OVERLAY_ZIP"
+          rm -rf overlay_tmp
+          unzip -qo "$OVERLAY_ZIP" -d overlay_tmp
+          bash overlay_tmp/apply-overlay.sh .
+          rm -rf overlay_tmp
 
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
@@ -80,21 +85,21 @@ jobs:
             exit 1
           fi
 
-          "$BUILD_TOOLS/zipalign" -v -p 4 "$UNSIGNED_APK" AxiomCode-aligned.apk
+          "$BUILD_TOOLS/zipalign" -v -p 4 "$UNSIGNED_APK" HexIDE-aligned.apk
           "$BUILD_TOOLS/apksigner" sign \
             --ks release.jks \
             --ks-key-alias "$KEY_ALIAS" \
             --ks-pass "env:KEYSTORE_PASSWORD" \
             --key-pass "env:KEY_PASSWORD" \
-            --out AxiomCode-release.apk \
-            AxiomCode-aligned.apk
+            --out HexIDE-release.apk \
+            HexIDE-aligned.apk
 
-          "$BUILD_TOOLS/apksigner" verify --verbose AxiomCode-release.apk
-          rm -f release.jks AxiomCode-aligned.apk
+          "$BUILD_TOOLS/apksigner" verify --verbose HexIDE-release.apk
+          rm -f release.jks HexIDE-aligned.apk
 
       - name: Upload Signed Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: AxiomCode-release-apk
-          path: AxiomCode-release.apk
+          name: HexIDE-release-apk
+          path: HexIDE-release.apk
           
