@@ -1,135 +1,96 @@
-name: Build Axiom Code APK
+name: Build Signed Axiom Code Release APK
 
 on:
   workflow_dispatch:
-    inputs:
-      icon:
-        description: "Launcher icon to bake into the APK"
-        required: true
-        default: "obsidian_dark"
-        type: choice
-        options:
-          - obsidian_dark
-          - ceramic_light
-          - midnight_cobalt
   push:
-    tags:
-      - "v*"
-
-permissions:
-  contents: write
+    branches: [ main ]
 
 jobs:
-  build:
+  build-release:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Fetch Acode v1.13.5 and apply Axiom Code overlay
+      - name: Prepare Base Source & Apply Axiom Code Overlay
         run: |
-          if [ -f "Acode-1.13.5.zip" ]; then
-            unzip -qo Acode-1.13.5.zip -d .
-            mv Acode-1.13.5 AxiomCode-main
-          else
-            git clone --depth 1 --branch v1.13.5 https://github.com/Acode-Foundation/Acode.git AxiomCode-main
+          if [ ! -f "package.json" ]; then
+            if [ -f "Acode-1.13.5.zip" ]; then
+              unzip -qo Acode-1.13.5.zip -d base_tmp
+            else
+              curl -L -o Acode-1.13.5.zip https://github.com/Acode-Foundation/Acode/archive/refs/tags/v1.13.5.zip
+              unzip -qo Acode-1.13.5.zip -d base_tmp
+            fi
+            cp -rf base_tmp/Acode-1.13.5/. .
+            rm -rf base_tmp Acode-1.13.5.zip
           fi
 
-          if [ ! -f "AxiomCode-1.13.5-overlay.zip" ]; then
-            echo "::error::Upload AxiomCode-1.13.5-overlay.zip to the repo root."
+          if [ -f "AxiomCode-1.13.5-overlay.zip" ]; then
+            rm -rf overlay_tmp
+            unzip -qo AxiomCode-1.13.5-overlay.zip -d overlay_tmp
+            bash overlay_tmp/apply-overlay.sh .
+            rm -rf overlay_tmp
+          fi
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Dependencies & Cordova Android
+        run: |
+          npm install -g cordova
+          npm install --legacy-peer-deps
+          npm run lang || true
+          if [ ! -d "platforms/android" ]; then
+            cordova platform add android --no-telemetry
+          fi
+
+      - name: Build Production Release APK
+        run: npm run build -- free prod apk
+
+      - name: Align & Sign Release APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > release.jks
+          SDK_DIR="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          BUILD_TOOLS=$(ls -d "$SDK_DIR/build-tools"/* | sort -V | tail -n 1)
+          UNSIGNED_APK=$(find platforms/android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
+
+          if [ -z "$UNSIGNED_APK" ]; then
+            echo "Error: Release APK not found!"
             exit 1
           fi
 
-          unzip -qo AxiomCode-1.13.5-overlay.zip -d _overlay
-          rm -f AxiomCode-main/src/lib/acode.js
-          find AxiomCode-main -type f -name '*ic_acode_*' -print0 | while IFS= read -r -d '' f; do
-            dir="$(dirname "$f")"
-            base="$(basename "$f")"
-            mv -f "$f" "$dir/${base//ic_acode_/ic_axiom_}"
-          done || true
-          cp -rf _overlay/overlay/. AxiomCode-main/
-          rm -rf _overlay
+          "$BUILD_TOOLS/zipalign" -v -p 4 "$UNSIGNED_APK" AxiomCode-aligned.apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks release.jks \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "env:KEYSTORE_PASSWORD" \
+            --key-pass "env:KEY_PASSWORD" \
+            --out AxiomCode-release.apk \
+            AxiomCode-aligned.apk
 
-      - name: Apply selected app icon
-        env:
-          SELECTED_ICON: ${{ inputs.icon || 'obsidian_dark' }}
-        run: |
-          ICON_FILE="axiom_icon_${SELECTED_ICON}.jpg"
-          if [ ! -f "$ICON_FILE" ] && [ -f "AxiomCode-main/branding/icons/$ICON_FILE" ]; then
-            ICON_FILE="AxiomCode-main/branding/icons/$ICON_FILE"
-          fi
-          if [ -f "$ICON_FILE" ]; then
-            python3 -m pip install --quiet pillow
-            python3 - "$ICON_FILE" << 'EOF'
-          import sys
-          from pathlib import Path
-          from PIL import Image, ImageDraw
+          "$BUILD_TOOLS/apksigner" verify --verbose AxiomCode-release.apk
+          rm -f release.jks AxiomCode-aligned.apk
 
-          img = Image.open(sys.argv[1])
-          res_dir = Path("AxiomCode-main/res/android")
-          sizes = {
-              "mipmap-mdpi": 48,
-              "mipmap-hdpi": 72,
-              "mipmap-xhdpi": 96,
-              "mipmap-xxhdpi": 144,
-              "mipmap-xxxhdpi": 192,
-          }
-          for folder, size in sizes.items():
-              out = res_dir / folder
-              out.mkdir(parents=True, exist_ok=True)
-              sq = img.resize((size, size), Image.Resampling.LANCZOS).convert("RGBA")
-              sq.save(out / "ic_launcher.webp", "WEBP", quality=92)
-              mask = Image.new("L", (size, size), 0)
-              ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
-              rd = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-              rd.paste(sq, (0, 0), mask)
-              rd.save(out / "ic_launcher_round.webp", "WEBP", quality=92)
-          EOF
-          fi
-
-      - name: Setup Java 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Install dependencies & Cordova setup
-        working-directory: AxiomCode-main
-        env:
-          NPM_CONFIG_LEGACY_PEER_DEPS: "true"
-        run: |
-          npm install
-          npm install -g cordova
-          rm -rf platforms plugins
-          cordova platform add android
-          npm run setup
-
-      - name: Build Axiom Code APK
-        working-directory: AxiomCode-main
-        env:
-          NPM_CONFIG_LEGACY_PEER_DEPS: "true"
-        run: |
-          node utils/storage_manager.mjs y
-          npm run build paid dev apk
-          cp platforms/android/app/build/outputs/apk/debug/app-debug.apk ../AxiomCode-debug.apk
-
-      - name: Upload APK artifact
+      - name: Upload Signed Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: AxiomCode-debug-apk
-          path: AxiomCode-debug.apk
-          if-no-files-found: error
-
-      - name: Publish to GitHub Release (on v* tags)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: AxiomCode-debug.apk
+          name: AxiomCode-release-apk
+          path: AxiomCode-release.apk
           
