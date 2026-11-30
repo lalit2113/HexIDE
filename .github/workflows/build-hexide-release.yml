@@ -69,6 +69,7 @@ jobs:
           npm install -g cordova@13.0.0
           npm install --legacy-peer-deps
           cordova telemetry off || true
+          cordova platform add android@15.1.0 --nosave
           cordova prepare android
 
       - name: Build unsigned Android Release APK
