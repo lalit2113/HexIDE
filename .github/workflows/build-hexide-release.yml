@@ -6,37 +6,15 @@ on:
     branches: [ main ]
 
 jobs:
-  build-release:
+  build:
     runs-on: ubuntu-latest
+    env:
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_HOME: /usr/local/lib/android/sdk
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Prepare Base Source & Apply Hex IDE Overlay
-        run: |
-          if [ ! -f "package.json" ]; then
-            if [ -f "Acode-1.13.5.zip" ]; then
-              unzip -qo Acode-1.13.5.zip -d base_tmp
-            else
-              curl -L -o Acode-1.13.5.zip https://github.com/Acode-Foundation/Acode/archive/refs/tags/v1.13.5.zip
-              unzip -qo Acode-1.13.5.zip -d base_tmp
-            fi
-            cp -rf base_tmp/Acode-1.13.5/. .
-            rm -rf base_tmp Acode-1.13.5.zip
-          fi
-
-          OVERLAY_ZIP=$(ls -1t HexIDE-1.13.5-overlay*.zip AxiomCode-1.13.5-overlay*.zip 2>/dev/null | head -n 1 || true)
-          if [ -z "$OVERLAY_ZIP" ]; then
-            echo "Error: No HexIDE or AxiomCode overlay ZIP found!"
-            exit 1
-          fi
-
-          echo "Applying overlay: $OVERLAY_ZIP"
-          rm -rf overlay_tmp
-          unzip -qo "$OVERLAY_ZIP" -d overlay_tmp
-          bash overlay_tmp/apply-overlay.sh .
-          rm -rf overlay_tmp
 
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
@@ -49,57 +27,79 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Android SDK
+      - name: Install Android SDK 36 & Build-Tools
         run: |
-          SDK_DIR="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          SDKMANAGER=$(find "$SDK_DIR/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)
-          yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "build-tools;36.0.0"
 
-      - name: Install Dependencies & Cordova Android
+      - name: Unpack base Acode & apply latest Hex IDE overlay
         run: |
-          npm install -g cordova
-          npm install --legacy-peer-deps
-          npm run lang || true
-          if [ ! -d "platforms/android" ]; then
-            cordova platform add android --no-telemetry
-          fi
-
-      - name: Build Production Release APK
-        run: npm run build -- free prod apk
-
-      - name: Align & Sign Release APK
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          echo "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > release.jks
-          SDK_DIR="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          BUILD_TOOLS=$(ls -d "$SDK_DIR/build-tools"/* | sort -V | tail -n 1)
-          UNSIGNED_APK=$(find platforms/android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
-
-          if [ -z "$UNSIGNED_APK" ]; then
-            echo "Error: Release APK not found!"
+          BASE_ZIP=$(ls -1 Acode-*.zip 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$BASE_ZIP" ]; then
+            echo "Error: No Acode base ZIP found!"
             exit 1
           fi
+          echo "Using base: $BASE_ZIP"
+          unzip -q "$BASE_ZIP" -d src_base
+          APP_DIR=$(find src_base -maxdepth 2 -name "config.xml" -exec dirname {} \; | head -n 1)
+          echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+
+          OVERLAY_ZIP=$(ls -1 HexIDE-*-overlay*.zip AxiomCode-*-overlay*.zip *overlay*.zip 2>/dev/null \
+            | grep -iv "web-dashboard" | sort -V | tail -n 1 || true)
+          if [ -z "$OVERLAY_ZIP" ]; then
+            echo "Error: No HexIDE or AxiomCode overlay ZIP found!"
+            ls -la
+            exit 1
+          fi
+          echo "Using overlay: $OVERLAY_ZIP"
+          unzip -q "$OVERLAY_ZIP" -d overlay_tmp
+          chmod +x overlay_tmp/apply-overlay.sh
+          ./overlay_tmp/apply-overlay.sh "$APP_DIR"
+
+          APP_VER=$(grep -oE 'version="[0-9]+\.[0-9]+\.[0-9]+"' "$APP_DIR/config.xml" | head -n 1 | cut -d'"' -f2)
+          echo "APP_VER=${APP_VER:-1.14.0}" >> "$GITHUB_ENV"
+          echo "Detected Hex IDE version: ${APP_VER:-1.14.0}"
+
+      - name: Install dependencies & build web bundle
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          npm install --legacy-peer-deps
+          npm run build-release || npm run build
+
+      - name: Build unsigned Android Release APK
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          npx cordova platform add android@latest --nosave || true
+          npx cordova build android --release
+
+      - name: Align & Sign Release APK
+        run: |
+          UNSIGNED_APK=$(find "$APP_DIR/platforms/android/app/build/outputs/apk/release" -name "*.apk" | head -n 1)
+          if [ -z "$UNSIGNED_APK" ]; then
+            echo "Error: Unsigned release APK not found!"
+            exit 1
+          fi
+
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > release.jks
+          BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/36.0.0"
 
           "$BUILD_TOOLS/zipalign" -v -p 4 "$UNSIGNED_APK" HexIDE-aligned.apk
           "$BUILD_TOOLS/apksigner" sign \
             --ks release.jks \
-            --ks-key-alias "$KEY_ALIAS" \
-            --ks-pass "env:KEYSTORE_PASSWORD" \
-            --key-pass "env:KEY_PASSWORD" \
+            --ks-key-alias "${{ secrets.KEY_ALIAS }}" \
+            --ks-pass "pass:${{ secrets.KEYSTORE_PASSWORD }}" \
+            --key-pass "pass:${{ secrets.KEY_PASSWORD }}" \
             --out HexIDE-release.apk \
             HexIDE-aligned.apk
 
           "$BUILD_TOOLS/apksigner" verify --verbose HexIDE-release.apk
           rm -f release.jks HexIDE-aligned.apk
 
-      - name: Upload Signed Release APK
+      - name: Upload Signed Hex IDE Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: HexIDE-release-apk
+          name: HexIDE-v${{ env.APP_VER }}-release-apk
           path: HexIDE-release.apk
           
