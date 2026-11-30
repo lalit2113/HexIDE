@@ -63,17 +63,18 @@ jobs:
           echo "APP_VER=${APP_VER:-1.14.0}" >> "$GITHUB_ENV"
           echo "Detected Hex IDE version: ${APP_VER:-1.14.0}"
 
-      - name: Install dependencies & build web bundle
+      - name: Install dependencies & prepare Android platform
         working-directory: ${{ env.APP_DIR }}
         run: |
+          npm install -g cordova@13.0.0
           npm install --legacy-peer-deps
-          npm run build-release || npm run build
+          cordova telemetry off || true
+          cordova prepare android
 
       - name: Build unsigned Android Release APK
         working-directory: ${{ env.APP_DIR }}
         run: |
-          npx cordova platform add android@latest --nosave || true
-          npx cordova build android --release
+          npm run build -- prod paid apk
 
       - name: Align & Sign Release APK
         run: |
