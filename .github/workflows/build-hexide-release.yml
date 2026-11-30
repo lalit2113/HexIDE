@@ -34,12 +34,13 @@ jobs:
             "platforms;android-36" \
             "build-tools;36.0.0"
 
-      - name: Unpack base Acode & apply latest Hex IDE overlay
+      - name: Download base Acode & apply latest Hex IDE overlay
         run: |
           BASE_ZIP=$(ls -1 Acode-*.zip 2>/dev/null | sort -V | tail -n 1 || true)
           if [ -z "$BASE_ZIP" ]; then
-            echo "Error: No Acode base ZIP found!"
-            exit 1
+            echo "Downloading Acode v1.13.5 base source..."
+            curl -fL "https://github.com/Acode-Foundation/Acode/archive/refs/tags/v1.13.5.zip" -o Acode-1.13.5.zip
+            BASE_ZIP="Acode-1.13.5.zip"
           fi
           echo "Using base: $BASE_ZIP"
           unzip -q "$BASE_ZIP" -d src_base
